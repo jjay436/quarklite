@@ -205,6 +205,14 @@ class UploadManager extends ChangeNotifier {
   void cancel(UploadTask task) {
     task.cancelRequested = true;
     task.cancelToken?.cancel();
+    // 还没被 worker 认领的任务直接置为已取消：否则 worker 取走后会先把整个文件
+    // 读完算 MD5/SHA1 才检查取消标志，取消一个 8GB 文件要白读一遍。
+    if (task.status == UploadStatus.pending) {
+      task
+        ..status = UploadStatus.canceled
+        ..stage = UploadStage.queued
+        ..speed = 0;
+    }
     notifyListeners();
   }
 
@@ -212,11 +220,21 @@ class UploadManager extends ChangeNotifier {
   /// 再次调用 [resume] 可从断点继续。
   void pause(UploadTask task) {
     if (!task.isActive) return;
-    task
-      ..paused = true
-      ..status = UploadStatus.uploading
-      ..cancelRequested = true
-      ..cancelToken?.cancel();
+    if (task.status == UploadStatus.pending) {
+      // 排队中的任务没有活跃请求，直接转为暂停态。
+      // 注意不能置成 uploading：没有 worker 会认领它，而 resume 只接受 paused，
+      // 任务会永久卡在“上传中”。
+      task
+        ..paused = true
+        ..status = UploadStatus.paused
+        ..stage = UploadStage.queued
+        ..speed = 0;
+    } else {
+      task
+        ..paused = true
+        ..cancelRequested = true
+        ..cancelToken?.cancel();
+    }
     notifyListeners();
   }
 
@@ -271,14 +289,10 @@ class UploadManager extends ChangeNotifier {
   void pauseAll(List<UploadTask> list) {
     final targets = list.where((t) => t.isActive).toList();
     if (targets.isEmpty) return;
+    // 复用 pause()，排队中的任务同样要直接转 paused，否则批量暂停后会卡死
     for (final t in targets) {
-      t
-        ..paused = true
-        ..status = UploadStatus.uploading
-        ..cancelRequested = true
-        ..cancelToken?.cancel();
+      pause(t);
     }
-    notifyListeners();
   }
 
   void resumeAll(List<UploadTask> list) {
@@ -353,6 +367,14 @@ class UploadManager extends ChangeNotifier {
     final app = AppState.I;
     RandomAccessFile? raf;
     try {
+      // 进入 worker 前可能已被取消（排队阶段点的取消），直接收尾，不做任何 IO
+      if (task.cancelRequested && !task.paused) {
+        task
+          ..status = UploadStatus.canceled
+          ..stage = UploadStage.queued;
+        return;
+      }
+
       // 空文件夹任务：仅创建远端目录
       if (task.isDirOnly) {
         task.stage = UploadStage.merging;
@@ -378,10 +400,7 @@ class UploadManager extends ChangeNotifier {
           ..sha1Hex = sha1Hex
           ..hashingDone = true;
       }
-      if (task.cancelRequested || task.status == UploadStatus.paused) {
-        task.status = UploadStatus.paused;
-        return;
-      }
+      if (_settleIfInterrupted(task)) return;
 
       // 2. 上传预申请（暂停后恢复时复用原会话，不重复申请）
       final targetFid = await _resolveDirFid(task.relDir);
@@ -394,10 +413,7 @@ class UploadManager extends ChangeNotifier {
             createdAt: stat.modified.millisecondsSinceEpoch,
             updatedAt: stat.modified.millisecondsSinceEpoch,
           );
-      if (task.cancelRequested || task.status == UploadStatus.paused) {
-        task.status = UploadStatus.paused;
-        return;
-      }
+      if (_settleIfInterrupted(task)) return;
       task.session = session;
       task.partSize = session.partSize > 0 ? session.partSize : _defaultPartSize;
       if (session.finish) {
@@ -408,10 +424,7 @@ class UploadManager extends ChangeNotifier {
         // 3. 秒传校验（哈希命中直接完成）
         final instant = await app.quark.uploadHash(
             md5: task.md5Hex!, sha1: task.sha1Hex!, taskId: session.taskId);
-        if (task.cancelRequested || task.status == UploadStatus.paused) {
-          task.status = UploadStatus.paused;
-          return;
-        }
+        if (_settleIfInterrupted(task)) return;
         if (instant) {
           _finishDone(task);
           return;
@@ -425,10 +438,7 @@ class UploadManager extends ChangeNotifier {
       var offset = task.committedBytes;
       var partNumber = task.nextPartNumber;
       while (offset < task.size) {
-        if (task.cancelRequested || task.status == UploadStatus.paused) {
-          task.status = UploadStatus.paused;
-          return;
-        }
+        if (_settleIfInterrupted(task)) return;
         final len = task.partSize < task.size - offset
             ? task.partSize
             : task.size - offset;
@@ -480,6 +490,18 @@ class UploadManager extends ChangeNotifier {
     unawaited(UploadNotifier.showDone(task.fileName));
   }
 
+  /// 中断收尾：区分用户「暂停」与「取消」，返回任务是否已中断。
+  /// 之前两种情况统一置为 paused，导致取消排队任务最终显示成「已暂停」。
+  bool _settleIfInterrupted(UploadTask task) {
+    if (task.status == UploadStatus.paused) return true;
+    if (!task.cancelRequested) return false;
+    task
+      ..status = task.paused ? UploadStatus.paused : UploadStatus.canceled
+      ..speed = 0;
+    notifyListeners();
+    return true;
+  }
+
   // ---------------- 分片 ----------------
 
   Future<String> _uploadPartWithRetry(
@@ -520,6 +542,12 @@ class UploadManager extends ChangeNotifier {
       builder.add(chunk);
       remaining -= chunk.length;
     }
+    // 读不满说明源文件被截断/改写：静默传入短分片会在合并阶段报出
+    // 难以定位的错误，这里直接失败并提示。
+    if (builder.length != len) {
+      throw QuarkException(
+          -1, '读取源文件失败：期望 $len 字节，实际 ${builder.length} 字节（文件可能已被修改）');
+    }
     return builder.takeBytes();
   }
 
@@ -534,6 +562,10 @@ class UploadManager extends ChangeNotifier {
     var processed = 0;
     try {
       while (true) {
+        // 哈希阶段也要能被暂停/取消打断，否则大文件暂停后仍会继续读盘
+        if (task.cancelRequested) {
+          throw QuarkException(-1, '上传已中断');
+        }
         final chunk = await raf.read(_hashChunkSize);
         if (chunk.isEmpty) break;
         md5Sink.add(chunk);

@@ -11,7 +11,10 @@ import '../utils/app_logger.dart';
 class Netdisk123Account {
   final String id; // 归一化 username，作为唯一键
   String username; // 展示用原始账号
-  String password; // 记住的密码（扫码登录为空）
+
+  /// 密码仅在本次运行的内存中保留，**不落盘**（应用重启后为空）。
+  /// 持久化只保存 token；token 失效时由用户在账号页重新登录。
+  String password;
   String token;
 
   Netdisk123Account({
@@ -21,10 +24,10 @@ class Netdisk123Account {
     this.token = '',
   });
 
+  /// 只持久化非敏感字段：密码永远不写入存储
   Map<String, dynamic> toJson() => {
         'id': id,
         'username': username,
-        'password': password,
         'token': token,
       };
 
@@ -32,7 +35,6 @@ class Netdisk123Account {
       Netdisk123Account(
         id: (j['id'] ?? j['username'] ?? '').toString(),
         username: (j['username'] ?? j['id'] ?? '').toString(),
-        password: (j['password'] ?? '').toString(),
         token: (j['token'] ?? '').toString(),
       );
 }
@@ -101,7 +103,6 @@ class Netdisk123State extends ChangeNotifier {
       // 兼容旧单账号迁移
       if (accounts.isEmpty) {
         final legacyToken = await _read(_kToken);
-        final legacyPassword = await _read(_kPassword);
         final legacyUsername = await _read(_kUsername);
         if (legacyToken.isNotEmpty && legacyUsername.isNotEmpty) {
           final id = _normalizeId(legacyUsername);
@@ -109,7 +110,6 @@ class Netdisk123State extends ChangeNotifier {
             Netdisk123Account(
               id: id,
               username: legacyUsername,
-              password: legacyPassword,
               token: legacyToken,
             )
           ];
@@ -121,7 +121,6 @@ class Netdisk123State extends ChangeNotifier {
             Netdisk123Account(
               id: id,
               username: legacyUsername.isNotEmpty ? legacyUsername : id,
-              password: legacyPassword,
               token: legacyToken,
             )
           ];
@@ -129,6 +128,8 @@ class Netdisk123State extends ChangeNotifier {
           await _persistAccounts();
         }
       }
+      // 清理历史版本写入的明文密码
+      await _purgeLegacyPassword();
       if (accounts.isNotEmpty) {
         _activeId ??= accounts.first.id;
         final a = active;
@@ -245,9 +246,9 @@ class Netdisk123State extends ChangeNotifier {
     final a = active;
     if (a != null) {
       client.setToken(a.token);
-      if (a.username.isNotEmpty && a.password.isNotEmpty) {
-        client.setCredentials(a.username, a.password);
-      } else if (a.username.isNotEmpty) {
+      if (a.username.isNotEmpty) {
+        // 密码只在本次运行内有效，重启后为空 → 客户端不会自动重登，
+        // 用户需要重新登录（这是不落盘密码的代价，换取密码不被明文保存）
         client.setCredentials(a.username, a.password);
       }
       // 校验
@@ -362,13 +363,25 @@ class Netdisk123State extends ChangeNotifier {
     if (_activeId != null && _activeId!.isNotEmpty) {
       await _write(_kActiveId, _activeId!);
     }
-    // 同步当前活跃账号的 token/password 到旧键（兼容旧版本回退）
+    // 同步当前活跃账号的 token/username 到旧键（兼容旧版本回退）。
+    // 密码不再写入任何存储。
     final a = active;
     if (a != null) {
       await _write(_kToken, a.token);
       await _write(_kUsername, a.username);
-      if (a.password.isNotEmpty) await _write(_kPassword, a.password);
     }
+    await _purgeLegacyPassword();
+  }
+
+  /// 删除历史版本留下的明文密码（安全存储与 SharedPreferences 两处）
+  Future<void> _purgeLegacyPassword() async {
+    try {
+      await _secure.delete(key: _kPassword);
+    } catch (_) {}
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.remove(_kPassword);
+    } catch (_) {}
   }
 
   Future<String> _read(String key) async {

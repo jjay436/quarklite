@@ -54,29 +54,27 @@ jobs:
         env:
           GOPEED_VERSION: ${{ vars.GOPEED_VERSION || 'v1.9.3' }}
 
-      - name: Cache keystore
-        uses: actions/cache@v4
-        with:
-          path: android/app/upload-keystore.jks
-          key: keystore-${{ github.repository }}
-
-      - name: Keystore + key.properties
+      - name: Restore keystore
         shell: bash
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          mkdir -p android/app
-          if [ ! -f android/app/upload-keystore.jks ]; then
-            keytool -genkeypair -v \
-              -keystore android/app/upload-keystore.jks \
-              -alias quarklite -keyalg RSA -keysize 2048 -validity 10000 \
-              -storepass quarklite2026 -keypass quarklite2026 \
-              -dname "CN=QuarkLite, OU=Dev, O=QuarkLite, L=Beijing, S=Beijing, C=CN"
+          # 签名密钥只能来自仓库 Secrets，缺失时直接失败：
+          # 自动生成新密钥会让签名指纹变化，已发布版本将无法覆盖安装。
+          if [ -z "$ANDROID_KEYSTORE_B64" ] || [ -z "$KEYSTORE_PASSWORD" ]; then
+            echo "::error::缺少 ANDROID_KEYSTORE_B64 / KEYSTORE_PASSWORD，请在 Settings → Secrets 中配置"
+            exit 1
           fi
-          # 每次都写，避免 keystore 命中缓存时退回 debug 签名（签名不一致会导致无法覆盖安装）
+          mkdir -p android/app
+          printf '%s' "$ANDROID_KEYSTORE_B64" | base64 -d > android/app/upload-keystore.jks
           printf '%s\n' \
             "storeFile=upload-keystore.jks" \
-            "storePassword=quarklite2026" \
-            "keyAlias=quarklite" \
-            "keyPassword=quarklite2026" > android/key.properties
+            "storePassword=${KEYSTORE_PASSWORD}" \
+            "keyAlias=${KEY_ALIAS:-quarklite}" \
+            "keyPassword=${KEY_PASSWORD:-$KEYSTORE_PASSWORD}" > android/key.properties
 
       - name: Build release APK
         run: |

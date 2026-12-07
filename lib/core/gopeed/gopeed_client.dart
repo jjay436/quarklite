@@ -9,11 +9,17 @@ import 'gopeed_models.dart';
 class GopeedClient implements DownloadClient {
   final Dio _dio;
 
-  GopeedClient(String baseUrl)
+  /// [apiToken] 与引擎启动时的 apiToken 一致，随每次请求以 X-Api-Token 头携带。
+  /// 引擎只监听 127.0.0.1，但本机其它进程可直接访问该端口，因此必须有鉴权。
+  GopeedClient(String baseUrl, {String? apiToken})
       : _dio = Dio(BaseOptions(
           baseUrl: '$baseUrl/api/v1',
           connectTimeout: const Duration(seconds: 5),
           receiveTimeout: const Duration(seconds: 10),
+          headers: {
+            if (apiToken != null && apiToken.isNotEmpty)
+              'X-Api-Token': apiToken,
+          },
         ));
 
   dynamic _check(Response<dynamic> resp) {

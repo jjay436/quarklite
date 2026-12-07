@@ -45,7 +45,8 @@ class DownloadService {
       } catch (e) {
         // 引擎进程可能在等待目录等异步操作期间退出（如被杀软终止），
         // 导致引擎状态被清空：重启引擎并重试一次，而不是直接报“引擎尚未启动”
-        if (e.toString().contains('下载引擎尚未启动') || !GopeedEngine.started) {
+        final engineDown = e is EngineNotStartedException || !GopeedEngine.started;
+        if (engineDown) {
           AppLogger.I.w('download', '引擎失效（$e），重启引擎并重试创建任务 name=$fileName');
           client = await GopeedEngine.ensureStarted();
           await _createTask(client,
@@ -136,7 +137,8 @@ class DownloadService {
         );
         AppLogger.I.i('download', '创建 BT 任务成功 name=${name ?? ''}');
       } catch (e) {
-        if (e.toString().contains('下载引擎尚未启动') || !GopeedEngine.started) {
+        final engineDown = e is EngineNotStartedException || !GopeedEngine.started;
+        if (engineDown) {
           AppLogger.I.w('download', '引擎失效（$e），重启引擎并重试 BT 任务 name=${name ?? ''}');
           client = await GopeedEngine.ensureStarted();
           await client.create(

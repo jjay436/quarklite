@@ -1,5 +1,6 @@
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
+import 'package:package_info_plus/package_info_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
 
@@ -20,7 +21,23 @@ class AppUpdate {
 class UpdateChecker {
   UpdateChecker._();
 
-  static const currentVersion = '1.3.2';
+  /// 运行时读取实际版本号（来自 pubspec / 构建产物），
+  /// 不要再写死常量——写死后每次发版都会对同版本用户提示“发现新版本”。
+  static String? _cachedVersion;
+
+  static Future<String?> _currentVersion() async {
+    if (_cachedVersion != null) return _cachedVersion;
+    try {
+      final info = await PackageInfo.fromPlatform();
+      final v = _normalize(info.version);
+      _cachedVersion = v;
+      return v;
+    } catch (_) {
+      // 取不到版本时不提示更新，避免误报
+      return null;
+    }
+  }
+
   static const _latestReleaseUrl =
       'https://api.github.com/repos/ZXEB/quarklite/releases/latest';
   static final Dio _dio = Dio(BaseOptions(
@@ -34,6 +51,8 @@ class UpdateChecker {
 
   static Future<AppUpdate?> check() async {
     try {
+      final current = await _currentVersion();
+      if (current == null) return null;
       final response = await _dio.get<dynamic>(_latestReleaseUrl);
       final data = response.data;
       if (data is! Map) return null;
@@ -41,7 +60,7 @@ class UpdateChecker {
       final version = _normalize(tag);
       final url = Uri.tryParse(data['html_url']?.toString() ?? '');
       if (version == null || url == null || !url.hasScheme) return null;
-      if (!_isNewer(version, currentVersion)) return null;
+      if (!_isNewer(version, current)) return null;
       return AppUpdate(
         version: version,
         releaseUrl: url,
@@ -76,7 +95,7 @@ class UpdateChecker {
         'skip' => '此次更新不再提醒',
         _ => '稍后提醒',
       },
-      hint: '当前版本 $currentVersion$notes',
+      hint: '当前版本 ${await _currentVersion() ?? ''}$notes',
     );
     if (choice == 'skip') {
       await _saveSkipped(update.version);

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -10,6 +11,15 @@ import '../../utils/app_logger.dart';
 import 'download_client.dart';
 import 'gopeed_client.dart';
 import 'ios_background_download_client.dart';
+
+/// 引擎尚未启动时抛出，供调用方按类型判断是否需要重启后重试
+/// （替代此前对异常文案做字符串匹配的做法）。
+class EngineNotStartedException implements Exception {
+  const EngineNotStartedException();
+
+  @override
+  String toString() => '下载引擎尚未启动';
+}
 
 class GopeedEngine {
   static const _channel = MethodChannel('quarklite.com/gopeed');
@@ -35,12 +45,22 @@ class GopeedEngine {
   static DownloadClient get client {
     final c = _client;
     if (c == null) {
-      throw Exception('下载引擎尚未启动');
+      throw const EngineNotStartedException();
     }
     return c;
   }
 
   static bool get started => _started;
+
+  /// 生成本次引擎会话的 API token（32 字节随机数）。
+  /// 引擎只监听 127.0.0.1，但本机任意进程都能访问该端口，
+  /// 没有 token 时任何本地程序都能通过 /api/v1/tasks 往任意路径写文件。
+  static String _newApiToken() {
+    final r = Random.secure();
+    return List<int>.generate(32, (_) => r.nextInt(256))
+        .map((b) => b.toRadixString(16).padLeft(2, '0'))
+        .join();
+  }
 
   /// 确保引擎已启动（未启动时自动拉起），供添加下载任务前调用
   /// [wait] 为 true 时等待一次完整启动尝试（最多约 16 秒），失败立即报错；
@@ -112,13 +132,14 @@ class GopeedEngine {
   static Future<void> _startAndroid() async {
     final docs = await getApplicationDocumentsDirectory();
     final storageDir = '${docs.path}/gopeed';
+    final apiToken = _newApiToken();
     final cfg = {
       'network': 'tcp',
       'address': '127.0.0.1:0',
       'storage': 'bolt',
       'storageDir': storageDir,
       'refreshInterval': 350,
-      'apiToken': '',
+      'apiToken': apiToken,
     };
     String lastError_ = '';
     for (var attempt = 0; attempt < 3; attempt++) {
@@ -135,7 +156,7 @@ class GopeedEngine {
         if (port == null || port <= 0) {
           throw Exception('引擎返回无效端口');
         }
-        _client = GopeedClient('http://127.0.0.1:$port');
+        _client = GopeedClient('http://127.0.0.1:$port', apiToken: apiToken);
         _started = true;
         return;
       } catch (e) {
@@ -169,6 +190,7 @@ class GopeedEngine {
     }
     final docs = await getApplicationDocumentsDirectory();
     final storageDir = '${docs.path}/gopeed';
+    final apiToken = _newApiToken();
     final exe = _findGopeedExe();
     if (exe == null) {
       lastError = '未找到 gopeed.exe，请确认程序目录完整';
@@ -191,7 +213,7 @@ class GopeedEngine {
         process = await Process.start(exe, [
           '-A', '127.0.0.1',
           '-P', '0',
-          '-T', '',
+          '-T', apiToken,
           '-d', storageDir,
         ]);
         _winProcess = process;
@@ -211,7 +233,7 @@ class GopeedEngine {
         if (port == null || port <= 0) {
           throw Exception('引擎未正常启动: $_winDiag');
         }
-        _client = GopeedClient('http://127.0.0.1:$port');
+        _client = GopeedClient('http://127.0.0.1:$port', apiToken: apiToken);
         _started = true;
         _winServerReady = true;
         _lastStartTime = DateTime.now();
