@@ -40,6 +40,10 @@ jobs:
         uses: subosito/flutter-action@v2
         with:
           channel: stable
+          # 固定版本：pubspec 的 Dart 约束是 ^3.12.2（对应 Flutter 3.44.x）。
+          # 不固定时 CI 会拉到最新 stable，其 Gradle 最低要求已升到 9.3.1，
+          # 与项目的 gradle-wrapper 8.14 不兼容，构建会直接失败。
+          flutter-version: '3.44.9'
 
       - name: Cache gopeed source
         uses: actions/cache@v4
